@@ -3959,10 +3959,8 @@ static void tvPublishUserSingleNotifs(void) {
     };
 
     NSString *localizedContentTmpl;
-    localizedContentTmpl = (gClientCount == 1) ? LocalizedString(@"There is %d active VNC client.", @"Localizable",
-                                                                 tvLocalizationBundle(), @"trollvncserver")
-                                               : LocalizedString(@"There are %d active VNC clients.", @"Localizable",
-                                                                 tvLocalizationBundle(), @"trollvncserver");
+    // iPControl: Vietnamese text
+    localizedContentTmpl = @"Đang được điều khiển (%d kết nối)";
 
     NSString *localizedContent = [NSString stringWithFormat:localizedContentTmpl, gClientCount];
     dispatch_async(dispatch_get_main_queue(), ^(void) {
@@ -3988,10 +3986,10 @@ static void tvPublishClientConnectedNotif(NSString *host) {
     };
 
     NSString *localizedContentTmpl;
-    localizedContentTmpl =
-        LocalizedString(@"A VNC client connected from %@.", @"Localizable", tvLocalizationBundle(), @"trollvncserver");
+    // iPControl: Vietnamese text, no host
+    localizedContentTmpl = @"Đã kết nối";
 
-    NSString *localizedContent = [NSString stringWithFormat:localizedContentTmpl, host];
+    NSString *localizedContent = localizedContentTmpl;
     dispatch_async(dispatch_get_main_queue(), ^(void) {
         [mgr popBannerWithContent:localizedContent userInfo:userInfo];
     });
@@ -4008,10 +4006,10 @@ static void tvPublishClientDisconnectedNotif(NSString *host) {
     };
 
     NSString *localizedContentTmpl;
-    localizedContentTmpl = LocalizedString(@"A VNC client disconnected from %@.", @"Localizable",
-                                           tvLocalizationBundle(), @"trollvncserver");
+    // iPControl: Vietnamese text, no host
+    localizedContentTmpl = @"Đã ngắt kết nối";
 
-    NSString *localizedContent = [NSString stringWithFormat:localizedContentTmpl, host];
+    NSString *localizedContent = localizedContentTmpl;
     dispatch_async(dispatch_get_main_queue(), ^(void) {
         [mgr popBannerWithContent:localizedContent userInfo:userInfo];
     });
