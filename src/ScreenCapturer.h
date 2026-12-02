@@ -77,6 +77,14 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)endCapture;
 
 /**
+ Optional gate checked before every capture (main thread). When it returns NO the
+ display is not re-rendered. Rendering asks the system compositor to draw the whole
+ screen again (~20 ms on older iPhones), so capturing only when a client is waiting
+ for a frame keeps video and heavy apps smooth. (iPControl)
+ */
+@property(nonatomic, copy, nullable) BOOL (^captureGate)(void);
+
+/**
  Set preferred frame rate range for the CADisplayLink driving capture.
  Pass 0 to any of the arguments to leave it unspecified (system default).
  On iOS 15+, preferredFrameRateRange will be used; on iOS 14, preferredFramesPerSecond uses maxFps.

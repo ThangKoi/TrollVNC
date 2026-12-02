@@ -1971,6 +1971,15 @@ NS_INLINE void copyRectsFromBackToFront(DirtyRect *rects, int rectCount) {
 
 static std::atomic<int> gInflight(0);
 
+// iPControl: capture only while a client waits for a frame. Set by every
+// FramebufferUpdateRequest, cleared when a captured frame is marked for sending.
+static std::atomic<bool> gFrameWanted(true);
+static void tvFrameRequestHook(rfbClientPtr cl, rfbFramebufferUpdateRequestMsg *msg) {
+    (void)cl;
+    (void)msg;
+    gFrameWanted.store(true, std::memory_order_relaxed);
+}
+
 // Track encode life-cycle to provide backpressure via inflight counter
 static void displayHook(rfbClientPtr cl) {
     (void)cl;
@@ -2500,7 +2509,7 @@ static void handleFramebuffer(CMSampleBufferRef sampleBuffer) {
                 swapBuffers();
                 for (size_t i = 0; i < lockedCount; ++i)
                     pthread_mutex_unlock(locked[i]);
-                rfbMarkRectAsModified(gScreen, 0, 0, gWidth, gHeight);
+                gFrameWanted.store(false, std::memory_order_relaxed), rfbMarkRectAsModified(gScreen, 0, 0, gWidth, gHeight);
 
 #if DEBUG
                 CFAbsoluteTime __tv_tSwap1 = CFAbsoluteTimeGetCurrent();
@@ -2511,7 +2520,7 @@ static void handleFramebuffer(CMSampleBufferRef sampleBuffer) {
             } else {
                 copyWithStrideTight((uint8_t *)gFrontBuffer, (uint8_t *)gBackBuffer, gWidth, gHeight,
                                     (size_t)gWidth * (size_t)gBytesPerPixel);
-                rfbMarkRectAsModified(gScreen, 0, 0, gWidth, gHeight);
+                gFrameWanted.store(false, std::memory_order_relaxed), rfbMarkRectAsModified(gScreen, 0, 0, gWidth, gHeight);
 
 #if DEBUG
                 CFAbsoluteTime __tv_tSwap1 = CFAbsoluteTimeGetCurrent();
@@ -2522,7 +2531,7 @@ static void handleFramebuffer(CMSampleBufferRef sampleBuffer) {
         } else {
             lockAllClientsBlocking();
             swapBuffers();
-            rfbMarkRectAsModified(gScreen, 0, 0, gWidth, gHeight);
+            gFrameWanted.store(false, std::memory_order_relaxed), rfbMarkRectAsModified(gScreen, 0, 0, gWidth, gHeight);
             unlockAllClientsBlocking();
 
 #if DEBUG
@@ -2565,7 +2574,7 @@ static void handleFramebuffer(CMSampleBufferRef sampleBuffer) {
                 swapBuffers();
                 for (size_t i = 0; i < lockedCount; ++i)
                     pthread_mutex_unlock(locked[i]);
-                rfbMarkRectAsModified(gScreen, 0, 0, gWidth, gHeight);
+                gFrameWanted.store(false, std::memory_order_relaxed), rfbMarkRectAsModified(gScreen, 0, 0, gWidth, gHeight);
 
 #if DEBUG
                 CFAbsoluteTime __tv_tSwap1 = CFAbsoluteTimeGetCurrent();
@@ -2577,7 +2586,7 @@ static void handleFramebuffer(CMSampleBufferRef sampleBuffer) {
                 // Whole screen copy fallback (tight -> tight)
                 copyWithStrideTight((uint8_t *)gFrontBuffer, (uint8_t *)gBackBuffer, gWidth, gHeight,
                                     (size_t)gWidth * (size_t)gBytesPerPixel);
-                rfbMarkRectAsModified(gScreen, 0, 0, gWidth, gHeight);
+                gFrameWanted.store(false, std::memory_order_relaxed), rfbMarkRectAsModified(gScreen, 0, 0, gWidth, gHeight);
 
 #if DEBUG
                 CFAbsoluteTime __tv_tSwap1 = CFAbsoluteTimeGetCurrent();
@@ -2588,7 +2597,7 @@ static void handleFramebuffer(CMSampleBufferRef sampleBuffer) {
             // Blocking swap to avoid tearing
             lockAllClientsBlocking();
             swapBuffers();
-            rfbMarkRectAsModified(gScreen, 0, 0, gWidth, gHeight);
+            gFrameWanted.store(false, std::memory_order_relaxed), rfbMarkRectAsModified(gScreen, 0, 0, gWidth, gHeight);
             unlockAllClientsBlocking();
 
 #if DEBUG
@@ -2794,9 +2803,9 @@ static void handleFramebuffer(CMSampleBufferRef sampleBuffer) {
             for (size_t i = 0; i < lockedCount; ++i)
                 pthread_mutex_unlock(locked[i]);
             if (fullScreen) {
-                rfbMarkRectAsModified(gScreen, 0, 0, gWidth, gHeight);
+                gFrameWanted.store(false, std::memory_order_relaxed), rfbMarkRectAsModified(gScreen, 0, 0, gWidth, gHeight);
             } else {
-                markRectsModified(rects, rectCount);
+                gFrameWanted.store(false, std::memory_order_relaxed), markRectsModified(rects, rectCount);
             }
 
 #if DEBUG
@@ -2810,7 +2819,7 @@ static void handleFramebuffer(CMSampleBufferRef sampleBuffer) {
                 // Whole screen copy fallback (tight -> tight)
                 copyWithStrideTight((uint8_t *)gFrontBuffer, (uint8_t *)gBackBuffer, gWidth, gHeight,
                                     (size_t)gWidth * (size_t)gBytesPerPixel);
-                rfbMarkRectAsModified(gScreen, 0, 0, gWidth, gHeight);
+                gFrameWanted.store(false, std::memory_order_relaxed), rfbMarkRectAsModified(gScreen, 0, 0, gWidth, gHeight);
 
 #if DEBUG
                 CFAbsoluteTime __tv_tSwap1 = CFAbsoluteTimeGetCurrent();
@@ -2820,7 +2829,7 @@ static void handleFramebuffer(CMSampleBufferRef sampleBuffer) {
             } else {
                 // Only copy dirty regions from back to front to reduce tearing and bandwidth
                 copyRectsFromBackToFront(rects, rectCount);
-                markRectsModified(rects, rectCount);
+                gFrameWanted.store(false, std::memory_order_relaxed), markRectsModified(rects, rectCount);
 
 #if DEBUG
                 CFAbsoluteTime __tv_tSwap1 = CFAbsoluteTimeGetCurrent();
@@ -2834,9 +2843,9 @@ static void handleFramebuffer(CMSampleBufferRef sampleBuffer) {
         lockAllClientsBlocking();
         swapBuffers();
         if (fullScreen) {
-            rfbMarkRectAsModified(gScreen, 0, 0, gWidth, gHeight);
+            gFrameWanted.store(false, std::memory_order_relaxed), rfbMarkRectAsModified(gScreen, 0, 0, gWidth, gHeight);
         } else {
-            markRectsModified(rects, rectCount);
+            gFrameWanted.store(false, std::memory_order_relaxed), markRectsModified(rects, rectCount);
         }
         unlockAllClientsBlocking();
 
@@ -4105,6 +4114,8 @@ static void clientGoneHook(rfbClientPtr cl) {
 
 static enum rfbNewClientAction newClientHook(rfbClientPtr cl) {
     cl->clientGoneHook = clientGoneHook;
+    cl->clientFramebufferUpdateRequestHook = tvFrameRequestHook;
+    gFrameWanted.store(true, std::memory_order_relaxed);
     if (!cl->viewOnly && gViewOnly)
         cl->viewOnly = TRUE;
 
@@ -4160,6 +4171,7 @@ static enum rfbNewClientAction newClientHook(rfbClientPtr cl) {
     if (!gIsCaptureStarted && gClientCount > 0 && gFrameHandler) {
         // Start capture when entering non-zero client population.
         gIsCaptureStarted = YES;
+        [ScreenCapturer sharedCapturer].captureGate = ^BOOL { return gFrameWanted.load(std::memory_order_relaxed); };
         [[ScreenCapturer sharedCapturer] startCaptureWithFrameHandler:gFrameHandler];
         TVLog(@"Screen capture started (clients=%d).", gClientCount);
     }

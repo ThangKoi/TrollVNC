@@ -392,6 +392,11 @@ static CFIndex sDirtyFrameCount = 0;
     if (!mFrameHandler)
         return;
 
+    // iPControl: skip the costly render while no client is waiting for a frame
+    BOOL (^gate)(void) = self.captureGate;
+    if (gate && !gate())
+        return;
+
     // Update the screen contents into our IOSurface
     BOOL displayChanged = [self updateDisplay:link];
     if (!displayChanged) {
