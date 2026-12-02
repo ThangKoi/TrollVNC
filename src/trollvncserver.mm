@@ -3222,9 +3222,14 @@ static void ptrAddEvent(int buttonMask, int x, int y, rfbClientPtr cl) {
     bool leftNow = (buttonMask & 1) != 0;
     bool leftPrev = (lastMask & 1) != 0;
     if (leftNow && !leftPrev) {
+        // iPControl: a touch that starts at the left edge is an edge swipe (interactive "back").
+        // Mark the whole touch with the digitizer's from-edge bits, as a real finger would be.
+        const uint32_t kFromEdgeFlat = 1u << 10, kFromEdgeTip = 1u << 11;
+        gen.digitizerEdgeMask = (gWidth > 0 && x <= MAX(2, gWidth * 4 / 100)) ? (kFromEdgeFlat | kFromEdgeTip) : 0;
         [gen touchDownAtPoints:&pt touchCount:1];
     } else if (!leftNow && leftPrev) {
         [gen liftUpAtPoints:&pt touchCount:1];
+        gen.digitizerEdgeMask = 0;
     } else if (leftNow) {
         CGPoint p = pt;
         [gen _updateTouchPoints:&p count:1];

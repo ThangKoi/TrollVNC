@@ -110,6 +110,11 @@ __used NS_INLINE void STAccurateSleep(NSTimeInterval seconds) {
 // Keep-Alive: interval in seconds. 0 disables the timer (default 0).
 @property (nonatomic) NSTimeInterval keepAliveInterval;
 
+// iPControl: extra digitizer mask bits for finger events (e.g. FromEdgeTip|FromEdgeFlat for a touch that
+// starts at the screen edge). UIKit copies them into UITouch._edgeType; without them
+// UIScreenEdgePanGestureRecognizer (interactive "back" swipe) never begins. 0 = none.
+@property (nonatomic) uint32_t digitizerEdgeMask;
+
 /* MARK: --- Touches --- */
 
 - (void)touchDown:(CGPoint)location;

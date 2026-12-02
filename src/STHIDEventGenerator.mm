@@ -468,7 +468,8 @@ static InterpolationType interpolationFromString(NSString *string) {
     uint64_t machTime = mach_absolute_time();
     IOHIDEventRef eventRef =
         IOHIDEventCreateDigitizerEvent(kCFAllocatorDefault, machTime, kIOHIDDigitizerTransducerTypeHand, 0, 0,
-                                       eventMask, 0, 0, 0, 0, 0, 0, 0, isTouching, kIOHIDEventOptionNone);
+                                       eventMask | _digitizerEdgeMask, 0, 0, 0, 0, 0, 0, 0, isTouching,
+                                       kIOHIDEventOptionNone);
 
     IOHIDEventSetIntegerValue(eventRef, kIOHIDEventFieldIsBuiltIn, 1);
     IOHIDEventSetIntegerValue(eventRef, kIOHIDEventFieldDigitizerIsDisplayIntegrated, 1);
@@ -518,7 +519,7 @@ static InterpolationType interpolationFromString(NSString *string) {
                                                             machTime,                // timestamp
                                                             pointInfo->identifier,   // index
                                                             pointInfo->identifier,   // identity
-                                                            eventMask,               // eventMask
+                                                            eventMask | _digitizerEdgeMask, // eventMask (+ edge bits)
                                                             point.x, point.y, 0,     // x, y, z
                                                             pointInfo->pathPressure, // tipPressure
                                                             90.0,                    // twist
