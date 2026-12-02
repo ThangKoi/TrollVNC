@@ -216,7 +216,7 @@
 			<key>label</key>
 			<string>Silence Notifications</string>
 			<key>default</key>
-			<true/>
+			<false/>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -228,7 +228,7 @@
 			<key>label</key>
 			<string>Connect/Disconnect Notifications</string>
 			<key>default</key>
-			<true/>
+			<false/>
 		</dict>
 
 		<!-- Keep-Alive (sec) -->

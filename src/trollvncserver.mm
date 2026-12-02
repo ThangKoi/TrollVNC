@@ -131,8 +131,8 @@ static int gRepeaterPort = 5500;
 static int gRepeaterId = 12345679;
 
 // User notifications
-static BOOL gUserClientNotifsEnabled = YES;
-static BOOL gUserSingleNotifsEnabled = YES;
+static BOOL gUserClientNotifsEnabled = NO; // iPControl: off unless turned on in Settings
+static BOOL gUserSingleNotifsEnabled = NO; // iPControl: off unless turned on in Settings
 
 // Blocked hosts (temporary blacklist)
 static NSMutableSet<NSString *> *gBlockedHosts = nil;
