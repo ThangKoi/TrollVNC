@@ -34,6 +34,7 @@ static NSString *const kPasteboardDarwinNotification = @"com.apple.pasteboard.no
 @property(nonatomic, assign) NSInteger lastObservedChangeCount;   // last seen changeCount from UIPasteboard
 @property(nonatomic, assign) NSInteger lastLocalSetBaselineCount; // changeCount observed right before a local set
 @property(nonatomic, assign) NSInteger suppressNextCallbacks;     // >0: skip next onChange and one system notify once
+@property(nonatomic, strong, nullable) dispatch_source_t pollTimer; // changeCount poll (Darwin notify is unreliable)
 @end
 
 @implementation ClipboardManager
@@ -96,6 +97,25 @@ static NSString *const kPasteboardDarwinNotification = @"com.apple.pasteboard.no
         self.lastObservedChangeCount = pb.changeCount;
         TVLog("Initial pasteboard changeCount=%ld", (long)self.lastObservedChangeCount);
     });
+
+    // The Darwin notification is missed for many copies on device, so also poll the
+    // change count (cheap; does not read the content). Duplicates are filtered by
+    // handlePasteboardChangeFromSystem via lastObservedChangeCount.
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    if (timer) {
+        dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC)),
+                                  (uint64_t)(500 * NSEC_PER_MSEC), (uint64_t)(100 * NSEC_PER_MSEC));
+        dispatch_source_set_event_handler(timer, ^{
+            __strong __typeof(weakSelf) selfRef = weakSelf;
+            if (!selfRef || !selfRef.started || selfRef.lastObservedChangeCount < 0)
+                return;
+            if ([UIPasteboard generalPasteboard].changeCount != selfRef.lastObservedChangeCount)
+                [selfRef handlePasteboardChangeFromSystem];
+        });
+        dispatch_resume(timer);
+        self.pollTimer = timer;
+        TVLog("Pasteboard changeCount polling started (500 ms)");
+    }
 }
 
 - (void)stop {
@@ -106,6 +126,11 @@ static NSString *const kPasteboardDarwinNotification = @"com.apple.pasteboard.no
 
     self.started = NO;
     TVLog("Stopping clipboard monitoring");
+
+    if (self.pollTimer) {
+        dispatch_source_cancel(self.pollTimer);
+        self.pollTimer = nil;
+    }
 
     if (self.notifyToken != 0) {
         notify_cancel(self.notifyToken);
@@ -148,7 +173,9 @@ static NSString *const kPasteboardDarwinNotification = @"com.apple.pasteboard.no
     // Baseline before set; and mark suppression to avoid echo
     self.lastLocalSetBaselineCount = pb.changeCount;
     self.lastSetValue = [text copy];
-    self.suppressNextCallbacks = 2; // 1 for immediate local callback, 1 for following system notify
+    // Only the following system change (the echo of this set) must be skipped: there is no
+    // immediate local callback here, so a count of 2 swallowed the user's next real copy.
+    self.suppressNextCallbacks = 1;
     TVLog("Remote setString length=%lu, baseline=%ld, suppression=%ld", (unsigned long)text.length,
           (long)self.lastLocalSetBaselineCount, (long)self.suppressNextCallbacks);
 
