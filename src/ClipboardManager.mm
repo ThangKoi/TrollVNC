@@ -35,6 +35,10 @@ static NSString *const kPasteboardDarwinNotification = @"com.apple.pasteboard.no
 @property(nonatomic, assign) NSInteger lastLocalSetBaselineCount; // changeCount observed right before a local set
 @property(nonatomic, assign) NSInteger suppressNextCallbacks;     // >0: skip next onChange and one system notify once
 @property(nonatomic, strong, nullable) dispatch_source_t pollTimer; // changeCount poll (Darwin notify is unreliable)
+// iPControl: every UIPasteboard call runs here, never on the main thread. Reading the pasteboard
+// can block for many seconds (e.g. TikTok's first launch puts lazily provided items on it); on the
+// main thread that stopped screen capture and touch input and froze the phone.
+@property(nonatomic, strong) dispatch_queue_t pbQueue;
 @end
 
 @implementation ClipboardManager
@@ -55,6 +59,8 @@ static NSString *const kPasteboardDarwinNotification = @"com.apple.pasteboard.no
         _lastObservedChangeCount = -1;
         _lastLocalSetBaselineCount = -1;
         _suppressNextCallbacks = 0;
+        _pbQueue = dispatch_queue_create("com.ipcontrol.trollvnc.pasteboard", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+        dispatch_queue_set_specific(_pbQueue, (__bridge void *)self, (__bridge void *)self, NULL);
     }
     return self;
 }
@@ -76,7 +82,7 @@ static NSString *const kPasteboardDarwinNotification = @"com.apple.pasteboard.no
     __weak __typeof(self) weakSelf = self;
     int token = 0;
     uint32_t status =
-        notify_register_dispatch(kPasteboardDarwinNotification.UTF8String, &token, dispatch_get_main_queue(), ^(int t) {
+        notify_register_dispatch(kPasteboardDarwinNotification.UTF8String, &token, self.pbQueue, ^(int t) {
             __strong __typeof(weakSelf) selfRef = weakSelf;
             if (!selfRef)
                 return;
@@ -92,7 +98,7 @@ static NSString *const kPasteboardDarwinNotification = @"com.apple.pasteboard.no
     }
 
     // Initialize baseline change count to avoid spurious first-time callbacks
-    dispatch_async(dispatch_get_main_queue(), ^{
+    dispatch_async(self.pbQueue, ^{
         UIPasteboard *pb = [UIPasteboard generalPasteboard];
         self.lastObservedChangeCount = pb.changeCount;
         TVLog("Initial pasteboard changeCount=%ld", (long)self.lastObservedChangeCount);
@@ -101,7 +107,7 @@ static NSString *const kPasteboardDarwinNotification = @"com.apple.pasteboard.no
     // The Darwin notification is missed for many copies on device, so also poll the
     // change count (cheap; does not read the content). Duplicates are filtered by
     // handlePasteboardChangeFromSystem via lastObservedChangeCount.
-    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self.pbQueue);
     if (timer) {
         dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC)),
                                   (uint64_t)(500 * NSEC_PER_MSEC), (uint64_t)(100 * NSEC_PER_MSEC));
@@ -140,6 +146,11 @@ static NSString *const kPasteboardDarwinNotification = @"com.apple.pasteboard.no
 }
 
 - (nullable NSString *)currentString {
+    if (dispatch_get_specific((__bridge void *)self) != (__bridge void *)self) {
+        __block NSString *r = nil;
+        dispatch_sync(self.pbQueue, ^{ r = [self currentString]; });
+        return r;
+    }
     UIPasteboard *pb = [UIPasteboard generalPasteboard];
     NSString *text = pb.string;
     if (text.length == 0)
@@ -150,6 +161,11 @@ static NSString *const kPasteboardDarwinNotification = @"com.apple.pasteboard.no
 - (void)setString:(NSString *)text {
     if (!text)
         return;
+    if (dispatch_get_specific((__bridge void *)self) != (__bridge void *)self) {
+        NSString *copy = [text copy];
+        dispatch_async(self.pbQueue, ^{ [self setString:copy]; });
+        return;
+    }
 
     UIPasteboard *pb = [UIPasteboard generalPasteboard];
 
@@ -167,6 +183,11 @@ static NSString *const kPasteboardDarwinNotification = @"com.apple.pasteboard.no
 - (void)setStringFromRemote:(NSString *)text {
     if (!text)
         return;
+    if (dispatch_get_specific((__bridge void *)self) != (__bridge void *)self) {
+        NSString *copy = [text copy];
+        dispatch_async(self.pbQueue, ^{ [self setStringFromRemote:copy]; });
+        return;
+    }
 
     UIPasteboard *pb = [UIPasteboard generalPasteboard];
 
