@@ -28,6 +28,7 @@
 #import <cstdio>
 #import <cstdlib>
 #import <cstring>
+#import <dlfcn.h>
 #import <errno.h>
 #import <fcntl.h>
 #import <mach-o/dyld.h>
@@ -4576,8 +4577,21 @@ static void setupRfbScreen(int argc, const char *argv[]) {
     gScreen->serverFormat.blueShift = 0;
     gScreen->frameBuffer = (char *)gFrontBuffer;
 
-    // Desktop name
-    gScreen->desktopName = strdup([gDesktopName UTF8String]);
+    // Desktop name. iPControl: append " udid:<UDID>" so a client can tell that a Wi-Fi connection and a
+    // USB one are the same iPhone (the app merges the two tiles).
+    NSString *udid = nil;
+    void *mg = dlopen("/usr/lib/libMobileGestalt.dylib", RTLD_LAZY);
+    CFTypeRef (*copyAnswer)(CFStringRef) = mg ? (CFTypeRef (*)(CFStringRef))dlsym(mg, "MGCopyAnswer") : NULL;
+    if (copyAnswer) {
+        CFTypeRef v = copyAnswer(CFSTR("UniqueDeviceID"));
+        if (v && CFGetTypeID(v) == CFStringGetTypeID())
+            udid = [(__bridge NSString *)v copy];
+        if (v)
+            CFRelease(v);
+    }
+    NSString *fullName = udid.length ? [NSString stringWithFormat:@"%@ udid:%@", gDesktopName, udid] : gDesktopName;
+    TVLog(@"Desktop name: %@", fullName);
+    gScreen->desktopName = strdup([fullName UTF8String]);
 
     // Server ports
     gScreen->port = gPort;
