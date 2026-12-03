@@ -1977,9 +1977,10 @@ static std::atomic<int> gInflight(0);
 // iPControl: capture only while a client waits for a frame. Set by every
 // FramebufferUpdateRequest, cleared when a captured frame is marked for sending.
 static std::atomic<bool> gFrameWanted(true);
+static BOOL IPCClientAllowed(rfbClientPtr cl);
 static void tvFrameRequestHook(rfbClientPtr cl, rfbFramebufferUpdateRequestMsg *msg) {
-    (void)cl;
     (void)msg;
+    IPCClientAllowed(cl); // drops a client that has not proved itself in time (the app asks for frames non-stop)
     gFrameWanted.store(true, std::memory_order_relaxed);
 }
 
@@ -2950,8 +2951,7 @@ NS_INLINE NSString *keysymToString(rfbKeySym ks) {
 }
 
 static void kbdAddEvent(rfbBool down, rfbKeySym keySym, rfbClientPtr cl) {
-    (void)cl;
-    if (gViewOnly)
+    if (gViewOnly || !IPCClientAllowed(cl))
         return;
 
     STHIDEventGenerator *gen = [STHIDEventGenerator sharedGenerator];
@@ -3119,6 +3119,8 @@ typedef struct {
     BOOL wheelFlushScheduled;          // whether a flush is pending for this client
     BOOL isRepeaterClient;             // whether this client is a repeater
     char clientId8[CLIENT_ID_LEN + 1]; // cached 8-char client id (NUL-terminated)
+    BOOL ipcVerified;                  // iPControl: the client proved it is the iPControl app (3.2-272.9+)
+    double ipcConnectedAt;             // iPControl: when the client connected (CFAbsoluteTime)
 } TVClientState;
 
 NS_INLINE TVClientState *tvGetClientState(rfbClientPtr cl) { return cl ? (TVClientState *)cl->clientData : NULL; }
@@ -3221,7 +3223,7 @@ static void wheelScheduleFlush(rfbClientPtr cl, CGPoint anchorPoint, double dela
 }
 
 static void ptrAddEvent(int buttonMask, int x, int y, rfbClientPtr cl) {
-    if (gViewOnly)
+    if (gViewOnly || !IPCClientAllowed(cl))
         return;
 
     STHIDEventGenerator *gen = [STHIDEventGenerator sharedGenerator];
@@ -4116,7 +4118,8 @@ static void clientGoneHook(rfbClientPtr cl) {
 }
 
 // iPControl: the desktop name proves this server is the iPControl build of TrollVNC.
-//   "ipc:" + base64url(udid bytes | unix seconds u32 BE | ECDSA P-256 signature r|s)
+//   "ipd:" + base64url(udid bytes | unix seconds u32 BE | ECDSA P-256 signature r|s)
+// ("ipd:" since 3.2-272.9 = this server also wants the app to prove itself, see IPCClientProof)
 // signed over "iPControl1" | udid bytes | seconds. A fresh one for every client (the time is checked).
 // libvncserver sends at most 127 characters of the name, hence the compact binary form.
 // The private key comes from the build (GitHub secret IPC_SIGN_KEY, XOR-masked hex of 04|X|Y|D).
@@ -4125,6 +4128,20 @@ static void clientGoneHook(rfbClientPtr cl) {
 #endif
 
 static NSString *gIPCUdid = nil;
+
+// recent names: a client proves itself by signing the name it was sent (two clients may connect at once)
+#define IPC_RECENT_NAMES 16
+static char *gIPCRecentNames[IPC_RECENT_NAMES];
+static int gIPCRecentNext = 0;
+static pthread_mutex_t gIPCRecentLock = PTHREAD_MUTEX_INITIALIZER;
+
+static void IPCRememberName(const char *name) {
+    pthread_mutex_lock(&gIPCRecentLock);
+    free(gIPCRecentNames[gIPCRecentNext]);
+    gIPCRecentNames[gIPCRecentNext] = strdup(name);
+    gIPCRecentNext = (gIPCRecentNext + 1) % IPC_RECENT_NAMES;
+    pthread_mutex_unlock(&gIPCRecentLock);
+}
 
 static SecKeyRef IPCSignKey(void) {
     static SecKeyRef key = NULL;
@@ -4227,7 +4244,135 @@ static char *IPCSignedDesktopName(void) {
     NSString *b64 = [blob base64EncodedStringWithOptions:0];
     b64 = [[[b64 stringByReplacingOccurrencesOfString:@"+" withString:@"-"]
         stringByReplacingOccurrencesOfString:@"/" withString:@"_"] stringByReplacingOccurrencesOfString:@"=" withString:@""];
-    return strdup([[@"ipc:" stringByAppendingString:b64] UTF8String]);
+    char *name = strdup([[@"ipd:" stringByAppendingString:b64] UTF8String]);
+    IPCRememberName(name);
+    return name;
+}
+
+// --- the other way round: only the iPControl app (0.3.6+) may drive this server -----------------------
+// Right after ServerInit the app sends message type 228: 3 bytes padding + ECDSA P-256 signature (r|s) over
+// "iPControl-client1" | desktop name it received, made with the app's key. Until then the client's
+// touches, keys and clipboard are ignored; a client that has not proved itself after 3 s is dropped.
+#define IPC_PROOF_MSG 228
+#define IPC_PROOF_GRACE_SEC 3.0
+static const char *kIPCClientPublicKey = "04eda2cfe5033fa6eaa14bde95214ee837ee8dba2cb4a1ab98d8d4811a2262fda6298836c0af7bb7f27a16b0d63b3d8c32b13291277ee2dd3d6a8428886d57ed85"; // 04|X|Y, not secret
+
+static SecKeyRef IPCClientKey(void) {
+    static SecKeyRef key = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        uint8_t raw[65];
+        for (size_t i = 0; i < 65; i++) {
+            unsigned v = 0;
+            sscanf(kIPCClientPublicKey + 2 * i, "%2x", &v);
+            raw[i] = (uint8_t)v;
+        }
+        NSDictionary *attrs = @{
+            (__bridge id)kSecAttrKeyType : (__bridge id)kSecAttrKeyTypeECSECPrimeRandom,
+            (__bridge id)kSecAttrKeyClass : (__bridge id)kSecAttrKeyClassPublic,
+            (__bridge id)kSecAttrKeySizeInBits : @256,
+        };
+        CFErrorRef err = NULL;
+        key = SecKeyCreateWithData((__bridge CFDataRef)[NSData dataWithBytes:raw length:65], (__bridge CFDictionaryRef)attrs, &err);
+        if (!key) {
+            TVLog(@"iPControl: client key unusable: %@", (__bridge NSError *)err);
+            if (err)
+                CFRelease(err);
+        }
+    });
+    return key;
+}
+
+// r|s -> DER, what SecKeyVerifySignature wants
+static NSData *IPCRawToDer(const uint8_t sig[64]) {
+    NSMutableData *der = [NSMutableData data];
+    uint8_t ints[2][34];
+    size_t lens[2];
+    for (int k = 0; k < 2; k++) {
+        const uint8_t *v = sig + 32 * k;
+        size_t l = 32;
+        while (l > 1 && *v == 0) {
+            v++;
+            l--;
+        }
+        size_t o = 0;
+        if (v[0] & 0x80)
+            ints[k][o++] = 0;
+        memcpy(ints[k] + o, v, l);
+        lens[k] = l + o;
+    }
+    uint8_t hdr[2] = {0x30, (uint8_t)(4 + lens[0] + lens[1])};
+    [der appendBytes:hdr length:2];
+    for (int k = 0; k < 2; k++) {
+        uint8_t ih[2] = {0x02, (uint8_t)lens[k]};
+        [der appendBytes:ih length:2];
+        [der appendBytes:ints[k] length:lens[k]];
+    }
+    return der;
+}
+
+static BOOL IPCProofValid(const uint8_t sig[64]) {
+    SecKeyRef key = IPCClientKey();
+    if (!key)
+        return NO;
+    NSData *der = IPCRawToDer(sig);
+    BOOL ok = NO;
+    pthread_mutex_lock(&gIPCRecentLock);
+    for (int i = 0; i < IPC_RECENT_NAMES && !ok; i++) {
+        if (!gIPCRecentNames[i])
+            continue;
+        NSMutableData *msg = [NSMutableData dataWithBytes:"iPControl-client1" length:17];
+        [msg appendBytes:gIPCRecentNames[i] length:strlen(gIPCRecentNames[i])];
+        ok = SecKeyVerifySignature(key, kSecKeyAlgorithmECDSASignatureMessageX962SHA256, (__bridge CFDataRef)msg,
+                                   (__bridge CFDataRef)der, NULL);
+    }
+    pthread_mutex_unlock(&gIPCRecentLock);
+    return ok;
+}
+
+static rfbBool IPCProofNewClient(rfbClientPtr cl, void **data) {
+    (void)cl;
+    *data = NULL;
+    return TRUE; // listen for the proof message on every client
+}
+
+static rfbBool IPCProofHandleMessage(rfbClientPtr cl, void *data, const rfbClientToServerMsg *message) {
+    (void)data;
+    if (message->type != IPC_PROOF_MSG)
+        return FALSE;
+    uint8_t buf[3 + 64];
+    if (rfbReadExact(cl, (char *)buf, sizeof(buf)) <= 0) {
+        rfbCloseClient(cl);
+        return TRUE;
+    }
+    TVClientState *st = (TVClientState *)cl->clientData;
+    if (st && IPCProofValid(buf + 3)) {
+        st->ipcVerified = YES;
+        TVLog(@"iPControl: client proved itself");
+    } else {
+        TVLog(@"iPControl: bad client proof, closing");
+        rfbCloseClient(cl);
+    }
+    return TRUE;
+}
+
+static rfbProtocolExtension gIPCProofExtension = {
+    .newClient = IPCProofNewClient,
+    .handleMessage = IPCProofHandleMessage,
+};
+
+// Input from a client: only once it proved to be the iPControl app. Runs on that client's thread.
+static BOOL IPCClientAllowed(rfbClientPtr cl) {
+    TVClientState *st = (TVClientState *)(cl ? cl->clientData : NULL);
+    if (!st)
+        return NO;
+    if (st->ipcVerified)
+        return YES;
+    if (CFAbsoluteTimeGetCurrent() - st->ipcConnectedAt > IPC_PROOF_GRACE_SEC) {
+        TVLog(@"iPControl: client did not prove itself, closing");
+        rfbCloseClient(cl);
+    }
+    return NO;
 }
 
 static enum rfbNewClientAction newClientHook(rfbClientPtr cl) {
@@ -4244,6 +4389,8 @@ static enum rfbNewClientAction newClientHook(rfbClientPtr cl) {
         st->wheelAccumPx = 0;
         st->wheelFlushScheduled = NO;
         st->clientId8[0] = '\0';
+        st->ipcVerified = NO;
+        st->ipcConnectedAt = CFAbsoluteTimeGetCurrent();
         cl->clientData = st;
     }
 
@@ -4326,7 +4473,8 @@ static enum rfbNewClientAction newClientHook(rfbClientPtr cl) {
 static std::atomic<int> gClipboardSuppressSend(0); // >0 means suppress sending clipboard to clients
 
 static void setXCutTextLatin1(char *str, int len, rfbClientPtr cl) {
-    (void)cl;
+    if (!IPCClientAllowed(cl))
+        return;
     if (!str || len < 0)
         len = 0;
 
@@ -4348,7 +4496,8 @@ static void setXCutTextLatin1(char *str, int len, rfbClientPtr cl) {
 }
 
 static void setXCutTextUTF8(char *str, int len, rfbClientPtr cl) {
-    (void)cl;
+    if (!IPCClientAllowed(cl))
+        return;
     if (!str || len < 0)
         len = 0;
 
@@ -4952,6 +5101,7 @@ static void tvStopRfbEventThread(void) {
 }
 
 static void initializeAndRunRfbServer(void) {
+    rfbRegisterProtocolExtension(&gIPCProofExtension); // iPControl: app proof (message 228)
     rfbInitServer(gScreen);
     TVLog(@"VNC server initialized on port %d, %dx%d, name '%@'", gPort, gWidth, gHeight, gDesktopName);
 
