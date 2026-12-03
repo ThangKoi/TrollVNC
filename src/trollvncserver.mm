@@ -29,6 +29,8 @@
 #import <cstdlib>
 #import <cstring>
 #import <dlfcn.h>
+#import <Security/Security.h>
+#import <time.h>
 #import <errno.h>
 #import <fcntl.h>
 #import <mach-o/dyld.h>
@@ -4113,6 +4115,121 @@ static void clientGoneHook(rfbClientPtr cl) {
     }
 }
 
+// iPControl: the desktop name proves this server is the iPControl build of TrollVNC.
+//   "ipc:" + base64url(udid bytes | unix seconds u32 BE | ECDSA P-256 signature r|s)
+// signed over "iPControl1" | udid bytes | seconds. A fresh one for every client (the time is checked).
+// libvncserver sends at most 127 characters of the name, hence the compact binary form.
+// The private key comes from the build (GitHub secret IPC_SIGN_KEY, XOR-masked hex of 04|X|Y|D).
+#ifndef IPC_SIGN_KEY
+#error "IPC_SIGN_KEY is not set"
+#endif
+
+static NSString *gIPCUdid = nil;
+
+static SecKeyRef IPCSignKey(void) {
+    static SecKeyRef key = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *hex = IPC_SIGN_KEY;
+        if (strlen(hex) != 194)
+            return;
+        uint8_t raw[97];
+        for (size_t i = 0; i < 97; i++) {
+            unsigned v = 0;
+            sscanf(hex + 2 * i, "%2x", &v);
+            raw[i] = (uint8_t)(v ^ ((i * 167 + 0x5A) & 0xFF));
+        }
+        NSData *data = [NSData dataWithBytes:raw length:sizeof(raw)];
+        memset(raw, 0, sizeof(raw));
+        NSDictionary *attrs = @{
+            (__bridge id)kSecAttrKeyType : (__bridge id)kSecAttrKeyTypeECSECPrimeRandom,
+            (__bridge id)kSecAttrKeyClass : (__bridge id)kSecAttrKeyClassPrivate,
+            (__bridge id)kSecAttrKeySizeInBits : @256,
+        };
+        CFErrorRef err = NULL;
+        key = SecKeyCreateWithData((__bridge CFDataRef)data, (__bridge CFDictionaryRef)attrs, &err);
+        if (!key) {
+            TVLog(@"iPControl: signing key unusable: %@", (__bridge NSError *)err);
+            if (err)
+                CFRelease(err);
+        }
+    });
+    return key;
+}
+
+// DER ECDSA signature -> r|s, 32 bytes each
+static BOOL IPCDerToRaw(NSData *der, uint8_t out[64]) {
+    const uint8_t *p = (const uint8_t *)der.bytes, *end = p + der.length;
+    if (end - p < 8 || *p++ != 0x30)
+        return NO;
+    size_t len = *p++;
+    if (len == 0x81)
+        p++;
+    else if (len & 0x80)
+        return NO;
+    for (int k = 0; k < 2; k++) {
+        if (end - p < 2 || *p++ != 0x02)
+            return NO;
+        size_t l = *p++;
+        if ((size_t)(end - p) < l)
+            return NO;
+        const uint8_t *v = p;
+        p += l;
+        while (l > 32 && *v == 0) {
+            v++;
+            l--;
+        }
+        if (l > 32)
+            return NO;
+        memset(out + 32 * k, 0, 32 - l);
+        memcpy(out + 32 * k + 32 - l, v, l);
+    }
+    return YES;
+}
+
+// "00008020-001A2B3C4D5EEF12" -> 12 bytes, 40 hex -> 20 bytes
+static NSData *IPCUdidBytes(NSString *udid) {
+    NSString *hex = [udid stringByReplacingOccurrencesOfString:@"-" withString:@""];
+    if (!(hex.length == 24 && udid.length == 25) && !(hex.length == 40 && udid.length == 40))
+        return nil;
+    NSMutableData *d = [NSMutableData dataWithLength:hex.length / 2];
+    uint8_t *b = (uint8_t *)d.mutableBytes;
+    const char *c = hex.UTF8String;
+    for (NSUInteger i = 0; i < d.length; i++) {
+        unsigned v = 0;
+        if (sscanf(c + 2 * i, "%2x", &v) != 1)
+            return nil;
+        b[i] = (uint8_t)v;
+    }
+    return d;
+}
+
+static char *IPCSignedDesktopName(void) {
+    NSData *u = IPCUdidBytes(gIPCUdid);
+    SecKeyRef key = IPCSignKey();
+    if (!u || !key)
+        return strdup([gDesktopName UTF8String]); // unsigned: iPControl refuses it
+    uint32_t t = htonl((uint32_t)time(NULL));
+    NSMutableData *msg = [NSMutableData dataWithBytes:"iPControl1" length:10];
+    [msg appendData:u];
+    [msg appendBytes:&t length:4];
+    CFErrorRef err = NULL;
+    NSData *der = CFBridgingRelease(SecKeyCreateSignature(key, kSecKeyAlgorithmECDSASignatureMessageX962SHA256,
+                                                          (__bridge CFDataRef)msg, &err));
+    if (err)
+        CFRelease(err);
+    uint8_t sig[64];
+    if (!der || !IPCDerToRaw(der, sig))
+        return strdup([gDesktopName UTF8String]);
+    NSMutableData *blob = [NSMutableData dataWithData:u];
+    [blob appendBytes:&t length:4];
+    [blob appendBytes:sig length:64];
+    NSString *b64 = [blob base64EncodedStringWithOptions:0];
+    b64 = [[[b64 stringByReplacingOccurrencesOfString:@"+" withString:@"-"]
+        stringByReplacingOccurrencesOfString:@"/" withString:@"_"] stringByReplacingOccurrencesOfString:@"=" withString:@""];
+    return strdup([[@"ipc:" stringByAppendingString:b64] UTF8String]);
+}
+
 static enum rfbNewClientAction newClientHook(rfbClientPtr cl) {
     cl->clientGoneHook = clientGoneHook;
     cl->clientFramebufferUpdateRequestHook = tvFrameRequestHook;
@@ -4132,6 +4249,10 @@ static enum rfbNewClientAction newClientHook(rfbClientPtr cl) {
 
     gClientCount++;
     TVLog(@"Client connected, active clients=%d", gClientCount);
+
+    // iPControl: a freshly signed name before this client's ServerInit. The old string is not freed:
+    // another client's thread may be copying it right now (a few hundred bytes per connection).
+    cl->screen->desktopName = IPCSignedDesktopName();
 
     // Add to global client states
     NSString *clientId = tvGenerateClientId8(cl->sock);
@@ -4577,8 +4698,8 @@ static void setupRfbScreen(int argc, const char *argv[]) {
     gScreen->serverFormat.blueShift = 0;
     gScreen->frameBuffer = (char *)gFrontBuffer;
 
-    // Desktop name. iPControl: append " udid:<UDID>" so a client can tell that a Wi-Fi connection and a
-    // USB one are the same iPhone (the app merges the two tiles).
+    // Desktop name. iPControl: signed UDID (see IPCSignedDesktopName) so the app knows this is our build and can
+    // tell that a Wi-Fi connection and a USB one are the same iPhone (it merges the two tiles).
     NSString *udid = nil;
     void *mg = dlopen("/usr/lib/libMobileGestalt.dylib", RTLD_LAZY);
     CFTypeRef (*copyAnswer)(CFStringRef) = mg ? (CFTypeRef (*)(CFStringRef))dlsym(mg, "MGCopyAnswer") : NULL;
@@ -4589,9 +4710,9 @@ static void setupRfbScreen(int argc, const char *argv[]) {
         if (v)
             CFRelease(v);
     }
-    NSString *fullName = udid.length ? [NSString stringWithFormat:@"%@ udid:%@", gDesktopName, udid] : gDesktopName;
-    TVLog(@"Desktop name: %@", fullName);
-    gScreen->desktopName = strdup([fullName UTF8String]);
+    gIPCUdid = udid;
+    gScreen->desktopName = IPCSignedDesktopName();
+    TVLog(@"iPControl: udid %@, signed name %s", udid, IPCSignKey() ? "yes" : "NO");
 
     // Server ports
     gScreen->port = gPort;

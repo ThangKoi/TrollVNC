@@ -155,7 +155,10 @@ jobs:
           bash devkit/gen-managed-plist.sh
 
       - name: Build package (${{ matrix.scheme }})
+        env:
+          IPC_SIGN_KEY: ${{ secrets.IPC_SIGN_KEY }}
         run: |
+          test ${#IPC_SIGN_KEY} -eq 194 || { echo "::error::secret IPC_SIGN_KEY missing"; exit 1; }
           source devkit/${{ matrix.scheme }}.sh
           FINALPACKAGE=1 gmake clean package
 

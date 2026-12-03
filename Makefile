@@ -1,4 +1,4 @@
-export PACKAGE_VERSION := 3.2-272.7
+export PACKAGE_VERSION := 3.2-272.8
 export THEOS_PACKAGE_SCHEME
 
 ifeq ($(THEOS_DEVICE_SIMULATOR),1)
@@ -38,6 +38,8 @@ endif
 trollvncserver_CCFLAGS += -std=c++20
 
 trollvncserver_CFLAGS += -DPACKAGE_VERSION=\"$(PACKAGE_VERSION)\"
+# iPControl signing key (GitHub secret IPC_SIGN_KEY), see IPCSignedDesktopName
+trollvncserver_CFLAGS += -DIPC_SIGN_KEY=\"$(IPC_SIGN_KEY)\"
 ifeq ($(THEOS_PACKAGE_SCHEME),)
 trollvncserver_CFLAGS += -DTHEOS_PACKAGE_SCHEME=\"legacy\"
 else
@@ -80,6 +82,7 @@ trollvncserver_FRAMEWORKS += Foundation
 trollvncserver_FRAMEWORKS += IOKit
 trollvncserver_FRAMEWORKS += IOSurface
 trollvncserver_FRAMEWORKS += QuartzCore
+trollvncserver_FRAMEWORKS += Security
 trollvncserver_FRAMEWORKS += UIKit
 trollvncserver_FRAMEWORKS += UserNotifications
 
