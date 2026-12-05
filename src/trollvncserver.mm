@@ -4119,7 +4119,8 @@ static void clientGoneHook(rfbClientPtr cl) {
 
 // iPControl: the desktop name proves this server is the iPControl build of TrollVNC.
 //   "ipd:" + base64url(udid bytes | unix seconds u32 BE | ECDSA P-256 signature r|s)
-// ("ipd:" since 3.2-272.9 = this server also wants the app to prove itself, see IPCClientProof)
+// ("ipd:" in 3.2-272.9: the app proves itself with message 228; "ipe:" since 3.2-272.10: with a license ticket,
+// message 229, see IPCTicketHandleMessage)
 // signed over "iPControl1" | udid bytes | seconds. A fresh one for every client (the time is checked).
 // libvncserver sends at most 127 characters of the name, hence the compact binary form.
 // The private key comes from the build (GitHub secret IPC_SIGN_KEY, XOR-masked hex of 04|X|Y|D).
@@ -4244,41 +4245,53 @@ static char *IPCSignedDesktopName(void) {
     NSString *b64 = [blob base64EncodedStringWithOptions:0];
     b64 = [[[b64 stringByReplacingOccurrencesOfString:@"+" withString:@"-"]
         stringByReplacingOccurrencesOfString:@"/" withString:@"_"] stringByReplacingOccurrencesOfString:@"=" withString:@""];
-    char *name = strdup([[@"ipd:" stringByAppendingString:b64] UTF8String]);
+    char *name = strdup([[@"ipe:" stringByAppendingString:b64] UTF8String]);
     IPCRememberName(name);
     return name;
 }
 
-// --- the other way round: only the iPControl app (0.3.6+) may drive this server -----------------------
-// Right after ServerInit the app sends message type 228: 3 bytes padding + ECDSA P-256 signature (r|s) over
-// "iPControl-client1" | desktop name it received, made with the app's key. Until then the client's
-// touches, keys and clipboard are ignored; a client that has not proved itself after 3 s is dropped.
-#define IPC_PROOF_MSG 228
+// --- the other way round: only a licensed iPControl app may drive this server (3.2-272.10) -----------------
+// Right after ServerInit the app sends message type 229:
+//   1 byte padding | ticket length u16 BE (138) | ticket | ECDSA P-256 signature (r|s) over
+//   "iPControl-client2" | desktop name it received, made with the app install's own key.
+// The ticket comes from the iPControl license server (it signs it with the license key, see repo/lib/license.js):
+//   [0] version 1 | [1..4] license id u32 BE | [5..8] valid until (unix seconds) u32 BE |
+//   [9..73] the install's public key 04|X|Y | [74..137] server signature r|s over "iPControl-ticket1" | bytes 0..73.
+// So an app without a valid license (or a copy of another install's ticket) cannot drive the phone.
+// Until then the client's touches, keys and clipboard are ignored; a client that has not proved itself after 3 s is
+// dropped, a bad proof closes it at once.
+#define IPC_TICKET_MSG 229
+#define IPC_TICKET_LEN 138
 #define IPC_PROOF_GRACE_SEC 3.0
-static const char *kIPCClientPublicKey = "04eda2cfe5033fa6eaa14bde95214ee837ee8dba2cb4a1ab98d8d4811a2262fda6298836c0af7bb7f27a16b0d63b3d8c32b13291277ee2dd3d6a8428886d57ed85"; // 04|X|Y, not secret
+static const char *kIPCLicensePublicKey = "0442ac78ec885a797907fe4e77e4f4b4cbafe11f331e79d102b0646e8698229e882fdf66d9b47159ca9e5b86fb2daa37afb5fb86582d61d2fea4785a04ec7c2e9d"; // 04|X|Y, not secret
 
-static SecKeyRef IPCClientKey(void) {
+static SecKeyRef IPCPublicKeyFromRaw(const uint8_t raw[65]) {
+    NSDictionary *attrs = @{
+        (__bridge id)kSecAttrKeyType : (__bridge id)kSecAttrKeyTypeECSECPrimeRandom,
+        (__bridge id)kSecAttrKeyClass : (__bridge id)kSecAttrKeyClassPublic,
+        (__bridge id)kSecAttrKeySizeInBits : @256,
+    };
+    CFErrorRef err = NULL;
+    SecKeyRef key = SecKeyCreateWithData((__bridge CFDataRef)[NSData dataWithBytes:raw length:65], (__bridge CFDictionaryRef)attrs, &err);
+    if (!key) {
+        TVLog(@"iPControl: public key unusable: %@", (__bridge NSError *)err);
+        if (err)
+            CFRelease(err);
+    }
+    return key;
+}
+
+static SecKeyRef IPCLicenseKey(void) {
     static SecKeyRef key = NULL;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         uint8_t raw[65];
         for (size_t i = 0; i < 65; i++) {
             unsigned v = 0;
-            sscanf(kIPCClientPublicKey + 2 * i, "%2x", &v);
+            sscanf(kIPCLicensePublicKey + 2 * i, "%2x", &v);
             raw[i] = (uint8_t)v;
         }
-        NSDictionary *attrs = @{
-            (__bridge id)kSecAttrKeyType : (__bridge id)kSecAttrKeyTypeECSECPrimeRandom,
-            (__bridge id)kSecAttrKeyClass : (__bridge id)kSecAttrKeyClassPublic,
-            (__bridge id)kSecAttrKeySizeInBits : @256,
-        };
-        CFErrorRef err = NULL;
-        key = SecKeyCreateWithData((__bridge CFDataRef)[NSData dataWithBytes:raw length:65], (__bridge CFDictionaryRef)attrs, &err);
-        if (!key) {
-            TVLog(@"iPControl: client key unusable: %@", (__bridge NSError *)err);
-            if (err)
-                CFRelease(err);
-        }
+        key = IPCPublicKeyFromRaw(raw);
     });
     return key;
 }
@@ -4311,22 +4324,41 @@ static NSData *IPCRawToDer(const uint8_t sig[64]) {
     return der;
 }
 
-static BOOL IPCProofValid(const uint8_t sig[64]) {
-    SecKeyRef key = IPCClientKey();
-    if (!key)
+static BOOL IPCVerify(SecKeyRef key, NSData *msg, const uint8_t sig[64]) {
+    return SecKeyVerifySignature(key, kSecKeyAlgorithmECDSASignatureMessageX962SHA256, (__bridge CFDataRef)msg,
+                                 (__bridge CFDataRef)IPCRawToDer(sig), NULL);
+}
+
+// ticket from the license server, still valid on this phone's clock, and the app holds the install key it names
+static BOOL IPCTicketProofValid(const uint8_t ticket[IPC_TICKET_LEN], const uint8_t sig[64]) {
+    SecKeyRef server = IPCLicenseKey();
+    if (!server || ticket[0] != 1)
         return NO;
-    NSData *der = IPCRawToDer(sig);
+    uint32_t until = ((uint32_t)ticket[5] << 24) | ((uint32_t)ticket[6] << 16) | ((uint32_t)ticket[7] << 8) | ticket[8];
+    if ((uint64_t)time(NULL) >= until) {
+        TVLog(@"iPControl: ticket expired");
+        return NO;
+    }
+    NSMutableData *signedPart = [NSMutableData dataWithBytes:"iPControl-ticket1" length:17];
+    [signedPart appendBytes:ticket length:74];
+    if (!IPCVerify(server, signedPart, ticket + 74)) {
+        TVLog(@"iPControl: ticket not from the license server");
+        return NO;
+    }
+    SecKeyRef install = IPCPublicKeyFromRaw(ticket + 9);
+    if (!install)
+        return NO;
     BOOL ok = NO;
     pthread_mutex_lock(&gIPCRecentLock);
     for (int i = 0; i < IPC_RECENT_NAMES && !ok; i++) {
         if (!gIPCRecentNames[i])
             continue;
-        NSMutableData *msg = [NSMutableData dataWithBytes:"iPControl-client1" length:17];
+        NSMutableData *msg = [NSMutableData dataWithBytes:"iPControl-client2" length:17];
         [msg appendBytes:gIPCRecentNames[i] length:strlen(gIPCRecentNames[i])];
-        ok = SecKeyVerifySignature(key, kSecKeyAlgorithmECDSASignatureMessageX962SHA256, (__bridge CFDataRef)msg,
-                                   (__bridge CFDataRef)der, NULL);
+        ok = IPCVerify(install, msg, sig);
     }
     pthread_mutex_unlock(&gIPCRecentLock);
+    CFRelease(install);
     return ok;
 }
 
@@ -4338,19 +4370,29 @@ static rfbBool IPCProofNewClient(rfbClientPtr cl, void **data) {
 
 static rfbBool IPCProofHandleMessage(rfbClientPtr cl, void *data, const rfbClientToServerMsg *message) {
     (void)data;
-    if (message->type != IPC_PROOF_MSG)
+    if (message->type != IPC_TICKET_MSG)
         return FALSE;
-    uint8_t buf[3 + 64];
+    uint8_t head[3]; // padding, length u16 BE
+    if (rfbReadExact(cl, (char *)head, sizeof(head)) <= 0) {
+        rfbCloseClient(cl);
+        return TRUE;
+    }
+    if ((((unsigned)head[1] << 8) | head[2]) != IPC_TICKET_LEN) {
+        TVLog(@"iPControl: unknown ticket size, closing");
+        rfbCloseClient(cl);
+        return TRUE;
+    }
+    uint8_t buf[IPC_TICKET_LEN + 64];
     if (rfbReadExact(cl, (char *)buf, sizeof(buf)) <= 0) {
         rfbCloseClient(cl);
         return TRUE;
     }
     TVClientState *st = (TVClientState *)cl->clientData;
-    if (st && IPCProofValid(buf + 3)) {
+    if (st && IPCTicketProofValid(buf, buf + IPC_TICKET_LEN)) {
         st->ipcVerified = YES;
-        TVLog(@"iPControl: client proved itself");
+        TVLog(@"iPControl: client proved its license");
     } else {
-        TVLog(@"iPControl: bad client proof, closing");
+        TVLog(@"iPControl: bad client ticket, closing");
         rfbCloseClient(cl);
     }
     return TRUE;
