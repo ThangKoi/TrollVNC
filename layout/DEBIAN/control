@@ -6,4 +6,4 @@ Depends: firmware (>= 14.0), preferenceloader
 Architecture: iphoneos-arm
 Author: 82Flex <82flex@gmail.com>
 Maintainer: 82Flex <82flex@gmail.com>
-Description: TrollVNC is a VNC server for iOS devices, allowing remote access and control of the device’s screen.
+Description: Máy chủ VNC cho iPControl. Cần app iPControl 0.3.10 trở lên trên máy tính: hãy cập nhật app trước, rồi mới cập nhật gói này.
