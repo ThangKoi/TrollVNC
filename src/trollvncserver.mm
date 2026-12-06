@@ -29,6 +29,7 @@
 #import <cstdlib>
 #import <cstring>
 #import <dlfcn.h>
+#import <notify.h>
 #import <Security/Security.h>
 #import <time.h>
 #import <errno.h>
@@ -880,14 +881,18 @@ static void parseDaemonOptions(void) {
 
     // Passwords via environment (leveraging existing setupRfbClassicAuthentication).
     // Classic VNC authentication uses only first 8 chars; truncate here for clarity.
-    NSString *fullPwd = [prefs objectForKey:@"FullPassword"];
+    // iPControl: no VNC passwords (the app only drives phones that check its license ticket, message 229);
+    // a password saved by an older build is ignored, so a phone never stays locked out of the app.
+    unsetenv("TROLLVNC_PASSWORD");
+    unsetenv("TROLLVNC_VIEWONLY_PASSWORD");
+    NSString *fullPwd = nil;
     BOOL hasFullPwd = NO, hasViewPwd = NO;
     if ([fullPwd isKindOfClass:[NSString class]]) {
         NSString *trunc = (fullPwd.length > 8) ? [fullPwd substringToIndex:8] : fullPwd;
         setenv("TROLLVNC_PASSWORD", trunc.UTF8String ?: "", 1);
         hasFullPwd = (trunc.length > 0);
     }
-    NSString *viewPwd = [prefs objectForKey:@"ViewOnlyPassword"];
+    NSString *viewPwd = nil;
     if ([viewPwd isKindOfClass:[NSString class]]) {
         NSString *trunc = (viewPwd.length > 8) ? [viewPwd substringToIndex:8] : viewPwd;
         setenv("TROLLVNC_VIEWONLY_PASSWORD", trunc.UTF8String ?: "", 1);
@@ -2263,12 +2268,79 @@ NS_INLINE void unlockAllClientsBlocking(void) {
     rfbReleaseClientIterator(it);
 }
 
+#pragma mark - iPControl: dark screen
+
+// iPControl: when the phone's screen goes dark (auto-lock, side button) the picture sent to the app goes black too,
+// instead of the last frame staying up as if the screen were still on. Lit again: the next frame is sent whole.
+static std::atomic<bool> gIPCBlanked(false);
+static std::atomic<bool> gIPCRefreshWhole(false);
+static dispatch_queue_t gIPCBlankQueue = NULL;
+
+static void IPCPaintBlack(void) {
+    if (!gScreen || !gFrontBuffer || !gFBSize)
+        return;
+    lockAllClientsBlocking();
+    memset(gFrontBuffer, 0, gFBSize);
+    rfbMarkRectAsModified(gScreen, 0, 0, gWidth, gHeight);
+    unlockAllClientsBlocking();
+}
+
+static void IPCApplyBlank(bool blanked) {
+    if (gIPCBlanked.exchange(blanked) == blanked)
+        return;
+    TVLog(@"iPControl: screen %@", blanked ? @"dark" : @"lit");
+    if (blanked) {
+        IPCPaintBlack();
+        // a frame being copied right now may land after the black one: paint again once it is through
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(400 * NSEC_PER_MSEC)), gIPCBlankQueue, ^{
+            if (gIPCBlanked.load())
+                IPCPaintBlack();
+        });
+    } else {
+        gIPCRefreshWhole.store(true);
+        [[ScreenCapturer sharedCapturer] forceNextFrameUpdate];
+    }
+}
+
+static void IPCWatchScreenBlank(void) {
+    if (gIPCBlankQueue)
+        return;
+    gIPCBlankQueue = dispatch_queue_create("com.82flex.trollvnc.ipc-blank", DISPATCH_QUEUE_SERIAL);
+    int token = 0;
+    uint32_t r = notify_register_dispatch("com.apple.springboard.hasBlankedScreen", &token, gIPCBlankQueue, ^(int t) {
+        uint64_t state = 0;
+        notify_get_state(t, &state);
+        IPCApplyBlank(state != 0);
+    });
+    if (r != NOTIFY_STATUS_OK) {
+        TVLog(@"iPControl: cannot watch the screen state (%u)", r);
+        return;
+    }
+    uint64_t state = 0;
+    notify_get_state(token, &state);
+    gIPCBlanked.store(state != 0);
+}
+
+/** a client just connected while the screen is dark: it gets black, not a stale frame */
+static void IPCBlankForNewClient(void) {
+    if (!gIPCBlankQueue)
+        return;
+    dispatch_async(gIPCBlankQueue, ^{
+        if (gIPCBlanked.load())
+            IPCPaintBlack();
+    });
+}
+
 static void handleFramebuffer(CMSampleBufferRef sampleBuffer) {
 
 #if DEBUG
     // Perf: overall start timestamp
     CFAbsoluteTime __tv_tStart = CFAbsoluteTimeGetCurrent();
 #endif
+
+    // iPControl: dark screen = black picture, keep it (IPCApplyBlank)
+    if (gIPCBlanked.load(std::memory_order_relaxed))
+        return;
 
     CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sampleBuffer);
     if (!pb) {
@@ -2338,6 +2410,9 @@ static void handleFramebuffer(CMSampleBufferRef sampleBuffer) {
 
     static int sLastRotQ = -1;
     bool rotationChanged = (sLastRotQ == -1) ? false : ((rotQ & 3) != (sLastRotQ & 3));
+    // iPControl: the screen just lit again: send the whole frame (unchanged tiles would stay black)
+    if (gIPCRefreshWhole.exchange(false))
+        rotationChanged = true;
     bool needsRotate = (rotQ != 0);
 
     vImage_Buffer srcBuf = {
@@ -4486,6 +4561,7 @@ static enum rfbNewClientAction newClientHook(rfbClientPtr cl) {
         [[ScreenCapturer sharedCapturer] startCaptureWithFrameHandler:gFrameHandler];
         TVLog(@"Screen capture started (clients=%d).", gClientCount);
     }
+    IPCBlankForNewClient(); // iPControl
 
     if (gClipboardEnabled && !gIsClipboardStarted && gClientCount > 0) {
         gIsClipboardStarted = YES;
@@ -5479,6 +5555,7 @@ int main(int argc, const char *argv[]) {
         prepareBulletinManager();
         prepareClipboardManager();
         prepareScreenCapturer();
+        IPCWatchScreenBlank(); // iPControl: dark screen = black picture
 
         initializeTilingOrReset();
         initializeAndRunRfbServer();

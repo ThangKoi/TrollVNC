@@ -109,49 +109,7 @@
 			<string>5901</string>
 		</dict>
 
-		<!-- Full-access Password -->
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string></string>
-			<key>footerText</key>
-			<string>Set a VNC password for full control. Leaving empty disables authentication (not recommended). Classic VNC authentication uses only the first 8 characters.</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSecureEditTextCell</string>
-			<key>defaults</key>
-			<string>com.82flex.trollvnc</string>
-			<key>key</key>
-			<string>FullPassword</string>
-			<key>label</key>
-			<string>Full-access Password</string>
-			<key>placeholder</key>
-			<string>8 characters max.</string>
-		</dict>
-
-		<!-- View-only Password -->
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string></string>
-			<key>footerText</key>
-			<string>Set a password for view-only access (no input). Classic VNC authentication uses only the first 8 characters.</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSecureEditTextCell</string>
-			<key>defaults</key>
-			<string>com.82flex.trollvnc</string>
-			<key>key</key>
-			<string>ViewOnlyPassword</string>
-			<key>label</key>
-			<string>View-only Password</string>
-			<key>placeholder</key>
-			<string>8 characters max.</string>
-		</dict>
+		<!-- iPControl: no VNC passwords (the server ignores them; the app checks a license ticket instead) -->
 
 		<!-- Clipboard Sync -->
 		<dict>
